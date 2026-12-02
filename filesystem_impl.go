@@ -37,17 +37,6 @@ func drainBody(body io.Reader) {
 	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxDrainBytes))
 }
 
-func withResolvedEnvdCallOpts(ctx context.Context, resolvedUser string, reqTimeout time.Duration) (context.Context, context.CancelFunc) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	ctx = transport.WithEnvdUser(ctx, resolvedUser)
-	if reqTimeout > 0 {
-		return context.WithTimeout(ctx, reqTimeout)
-	}
-	return ctx, func() {}
-}
-
 // FsOptions holds per-call options across filesystem operations.
 type FsOptions struct {
 	User           string
@@ -313,7 +302,7 @@ func (f *Filesystem) ReadStream(ctx context.Context, filePath string, opts FsOpt
 
 func (f *Filesystem) readStream(ctx context.Context, filePath string, opts FsOptions, timeout time.Duration) (io.ReadCloser, error) {
 	domain, accessToken, gatingVer, envdCli := f.sbx.envdSnapshot()
-	resolvedUser := resolveEnvdUser(gatingVer, opts.User)
+	resolvedUser := resolveEnvdUser(gatingVer, f.sbx.cfg.DefaultUser, opts.User)
 	u, err := f.sbx.buildFileURLFromSnapshot(fileURLParams{
 		domain:       domain,
 		accessToken:  accessToken,
@@ -466,7 +455,7 @@ func (f *Filesystem) Compose(ctx context.Context, sources []string, destination 
 		return nil, &InvalidArgumentError{Message: "destination is required"}
 	}
 
-	resolvedUser := resolveEnvdUser(gatingVer, opts.User)
+	resolvedUser := resolveEnvdUser(gatingVer, f.sbx.cfg.DefaultUser, opts.User)
 	callCtx, cancel := withResolvedEnvdCallOpts(ctx, resolvedUser, unaryEnvdTimeout(f.sbx, opts.effectiveTimeout()))
 	defer cancel()
 
@@ -561,7 +550,7 @@ func (f *Filesystem) uploadOne(ctx context.Context, filePath string, r io.Reader
 		}
 	}
 
-	resolvedUser := resolveEnvdUser(gatingVer, opts.User)
+	resolvedUser := resolveEnvdUser(gatingVer, f.sbx.cfg.DefaultUser, opts.User)
 	u, err := f.sbx.buildFileURLFromSnapshot(fileURLParams{
 		domain:       domain,
 		accessToken:  accessToken,
@@ -750,7 +739,7 @@ func (f *Filesystem) WatchWithOptions(ctx context.Context, dirPath string, opts 
 	if cli == nil || cli.Filesystem == nil {
 		return nil, newSandboxError("envd client is not initialized", nil)
 	}
-	resolvedUser := resolveEnvdUser(gatingVer, opts.User)
+	resolvedUser := resolveEnvdUser(gatingVer, f.sbx.cfg.DefaultUser, opts.User)
 	baseCtx, optCancel := withResolvedEnvdCallOpts(ctx, resolvedUser, 0)
 	streamCtx, streamCancel := context.WithCancelCause(baseCtx)
 	cancelAll := func() {

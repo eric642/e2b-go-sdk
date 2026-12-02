@@ -20,8 +20,7 @@ import (
 // stream fails, or Disconnect is called. Call Wait to block and collect the
 // final exit code.
 type CommandHandle struct {
-	sbx  *Sandbox
-	user string
+	sbx *Sandbox
 
 	stdoutCh chan []byte
 	stderrCh chan []byte
@@ -136,14 +135,6 @@ func (h *CommandHandle) ExitCode() (int32, bool) {
 	return h.result.ExitCode, true
 }
 
-func (h *CommandHandle) resolveReqOpts(opts []CommandRequestOptions) CommandRequestOptions {
-	o := firstCommandReqOpts(opts)
-	if o.User == "" {
-		o.User = h.user
-	}
-	return o
-}
-
 // Stdout returns a buffered channel (capacity 32) of stdout byte slices.
 // Sends are non-blocking: if the channel buffer is full because the consumer
 // is slow or not reading, incoming chunks are dropped without blocking the
@@ -223,7 +214,12 @@ func (h *CommandHandle) Kill(ctx context.Context, opts ...CommandRequestOptions)
 	if err != nil {
 		return false, err
 	}
-	return killProcess(ctx, h.sbx, pid, h.resolveReqOpts(opts))
+	return killProcess(
+		ctx,
+		h.sbx,
+		pid,
+		firstCommandReqOpts(opts),
+	)
 }
 
 // SendSignal sends sig (SignalSIGTERM or SignalSIGKILL) to the running command
@@ -237,7 +233,12 @@ func (h *CommandHandle) SendSignal(ctx context.Context, sig Signal, opts ...Comm
 	if err != nil {
 		return false, err
 	}
-	return (&Commands{sbx: h.sbx}).SendSignal(ctx, pid, sig, h.resolveReqOpts(opts))
+	return (&Commands{sbx: h.sbx}).SendSignal(
+		ctx,
+		pid,
+		sig,
+		opts...,
+	)
 }
 
 // SendStdin writes data to the command's stdin.
@@ -249,7 +250,12 @@ func (h *CommandHandle) SendStdin(ctx context.Context, data []byte, opts ...Comm
 	if err != nil {
 		return err
 	}
-	return (&Commands{sbx: h.sbx}).SendStdin(ctx, pid, data, h.resolveReqOpts(opts))
+	return (&Commands{sbx: h.sbx}).SendStdin(
+		ctx,
+		pid,
+		data,
+		opts...,
+	)
 }
 
 // StreamInput opens a persistent, ordered client-streaming stdin connection to
@@ -262,7 +268,7 @@ func (h *CommandHandle) StreamInput(ctx context.Context, opts ...CommandRequestO
 	if err != nil {
 		return nil, err
 	}
-	return (&Commands{sbx: h.sbx}).StreamInput(ctx, pid, h.resolveReqOpts(opts))
+	return (&Commands{sbx: h.sbx}).StreamInput(ctx, pid, opts...)
 }
 
 // CloseStdin closes the command's stdin descriptor to signal EOF. Requires
@@ -278,7 +284,7 @@ func (h *CommandHandle) CloseStdin(ctx context.Context, opts ...CommandRequestOp
 	if err != nil {
 		return err
 	}
-	return (&Commands{sbx: h.sbx}).closeStdinChecked(ctx, pid, h.resolveReqOpts(opts))
+	return (&Commands{sbx: h.sbx}).closeStdinChecked(ctx, pid, firstCommandReqOpts(opts))
 }
 
 // SendPty writes raw terminal bytes into this PTY session.
@@ -290,7 +296,12 @@ func (h *CommandHandle) SendPty(ctx context.Context, data []byte, opts ...Comman
 	if err != nil {
 		return err
 	}
-	return (&Pty{sbx: h.sbx}).SendInput(ctx, pid, data, h.resolveReqOpts(opts))
+	return (&Pty{sbx: h.sbx}).SendInput(
+		ctx,
+		pid,
+		data,
+		opts...,
+	)
 }
 
 // StreamPtyInput opens a persistent, ordered client-streaming PTY input
@@ -303,7 +314,7 @@ func (h *CommandHandle) StreamPtyInput(ctx context.Context, opts ...CommandReque
 	if err != nil {
 		return nil, err
 	}
-	return (&Pty{sbx: h.sbx}).StreamInput(ctx, pid, h.resolveReqOpts(opts))
+	return (&Pty{sbx: h.sbx}).StreamInput(ctx, pid, opts...)
 }
 
 // ResizePty changes this PTY session's terminal dimensions (columns and rows).
@@ -315,7 +326,13 @@ func (h *CommandHandle) ResizePty(ctx context.Context, cols, rows uint32, opts .
 	if err != nil {
 		return err
 	}
-	return (&Pty{sbx: h.sbx}).Resize(ctx, pid, cols, rows, h.resolveReqOpts(opts))
+	return (&Pty{sbx: h.sbx}).Resize(
+		ctx,
+		pid,
+		cols,
+		rows,
+		opts...,
+	)
 }
 
 func (h *CommandHandle) startStream(streamCtx context.Context, stream eventStream) {

@@ -132,7 +132,12 @@ func (c *Commands) Start(ctx context.Context, cmd string, opts RunOptions) (*Com
 		req.Header().Set("Connect-Timeout-Ms", strconv.Itoa(opts.TimeoutMs))
 	}
 
-	streamCtx, clearStartTimeout, cancelAll := startStreamContext(ctx, c.sbx, opts.User, opts.RequestTimeout)
+	streamCtx, clearStartTimeout, cancelAll := startStreamContext(
+		ctx,
+		c.sbx,
+		c.sbx.resolveUser(opts.User),
+		opts.RequestTimeout,
+	)
 
 	stream, err := c.sbx.envdClients().Process.Start(streamCtx, req)
 	if err != nil {
@@ -143,7 +148,6 @@ func (c *Commands) Start(ctx context.Context, cmd string, opts RunOptions) (*Com
 
 	retain := opts.RetainOutput == nil || *opts.RetainOutput
 	handle := newCommandHandle(c.sbx, opts.OnStdout, opts.OnStderr, nil, retain)
-	handle.user = opts.User
 	handle.clearStartTimeout = clearStartTimeout
 	handle.cancel = cancelAll
 	handle.startStream(streamCtx, &startStream{s: stream})
@@ -214,7 +218,6 @@ func connectProcessSelector(
 		handle.pid = initialPID
 		handle.markStarted()
 	}
-	handle.user = user
 	handle.clearStartTimeout = clearStartTimeout
 	handle.cancel = cancelAll
 	handle.startStream(streamCtx, &connectStream{s: stream})
@@ -227,7 +230,7 @@ func connectProcessSelector(
 // Envd: >= v0.1.0
 func (c *Commands) List(ctx context.Context, opts ...CommandRequestOptions) ([]ProcessInfo, error) {
 	o := firstCommandReqOpts(opts)
-	callCtx, cancel := withEnvdCallOpts(ctx, c.sbx, o.User, unaryEnvdTimeout(c.sbx, o.RequestTimeout))
+	callCtx, cancel := withResolvedEnvdCallOpts(ctx, o.User, unaryEnvdTimeout(c.sbx, o.RequestTimeout))
 	defer cancel()
 
 	resp, err := c.sbx.envdClients().Process.List(callCtx, connect.NewRequest(&procpb.ListRequest{}))
@@ -309,7 +312,7 @@ func killProcess(ctx context.Context, sbx *Sandbox, pid uint32, opts CommandRequ
 }
 
 func sendProcessSignal(ctx context.Context, sbx *Sandbox, selector *procpb.ProcessSelector, sig procpb.Signal, opts CommandRequestOptions) (bool, error) {
-	callCtx, cancel := withEnvdCallOpts(ctx, sbx, opts.User, unaryEnvdTimeout(sbx, opts.RequestTimeout))
+	callCtx, cancel := withResolvedEnvdCallOpts(ctx, opts.User, unaryEnvdTimeout(sbx, opts.RequestTimeout))
 	defer cancel()
 
 	req := connect.NewRequest(&procpb.SendSignalRequest{
@@ -331,7 +334,7 @@ func sendProcessSignal(ctx context.Context, sbx *Sandbox, selector *procpb.Proce
 // Envd: >= v0.1.0
 func (c *Commands) SendStdin(ctx context.Context, pid uint32, data []byte, opts ...CommandRequestOptions) error {
 	o := firstCommandReqOpts(opts)
-	callCtx, cancel := withEnvdCallOpts(ctx, c.sbx, o.User, unaryEnvdTimeout(c.sbx, o.RequestTimeout))
+	callCtx, cancel := withResolvedEnvdCallOpts(ctx, o.User, unaryEnvdTimeout(c.sbx, o.RequestTimeout))
 	defer cancel()
 
 	req := connect.NewRequest(&procpb.SendInputRequest{
@@ -372,7 +375,7 @@ func (c *Commands) CloseStdin(ctx context.Context, pid uint32, opts ...CommandRe
 }
 
 func (c *Commands) closeStdinChecked(ctx context.Context, pid uint32, o CommandRequestOptions) error {
-	callCtx, cancel := withEnvdCallOpts(ctx, c.sbx, o.User, unaryEnvdTimeout(c.sbx, o.RequestTimeout))
+	callCtx, cancel := withResolvedEnvdCallOpts(ctx, o.User, unaryEnvdTimeout(c.sbx, o.RequestTimeout))
 	defer cancel()
 
 	req := connect.NewRequest(&procpb.CloseStdinRequest{
@@ -419,12 +422,12 @@ func (cs *CommandInputStream) Close() error {
 // metadata without attaching reqTimeout to the full stream lifetime. Instead,
 // a handshake timer cancels streamCtx with a *TimeoutError if
 // clearStartTimeout is not called before the resolved request timeout elapses.
-func startStreamContext(ctx context.Context, sbx *Sandbox, user string, reqTimeout time.Duration) (
+func startStreamContext(ctx context.Context, sbx *Sandbox, resolvedUser string, reqTimeout time.Duration) (
 	streamCtx context.Context,
 	clearStartTimeout func(),
 	cancelAll func(),
 ) {
-	callCtx, optCancel := withEnvdCallOpts(ctx, sbx, user, 0)
+	callCtx, optCancel := withResolvedEnvdCallOpts(ctx, resolvedUser, 0)
 	streamCtx, cancelCause := context.WithCancelCause(callCtx)
 
 	timeout := unaryEnvdTimeout(sbx, reqTimeout)

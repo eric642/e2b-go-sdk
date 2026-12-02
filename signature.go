@@ -65,16 +65,16 @@ func GetSignature(filePath string, operation SignatureOperation, envdAccessToken
 // UploadURL builds a local HTTP URL the caller can POST a file to (/files).
 // When filePath is empty, the ?path= query parameter is omitted (for multipart
 // uploads that supply filenames in part headers). For envd >= v0.4.0, the
-// default username parameter is omitted unless opts.User is set. Returns
-// *InvalidArgumentError if opts.ExpirationInSeconds > 0 when the sandbox has no
-// EnvdAccessToken.
+// default username parameter is omitted unless opts.User or Config.DefaultUser
+// is set. Returns *InvalidArgumentError if opts.ExpirationInSeconds > 0 when
+// the sandbox has no EnvdAccessToken.
 func (s *Sandbox) UploadURL(filePath string, opts SignatureOptions) (string, error) {
 	return s.buildFileURL(filePath, SignatureWrite, opts, true)
 }
 
 // DownloadURL builds a local HTTP URL the caller can GET a file from (/files).
 // For envd >= v0.4.0, the default username parameter is omitted unless
-// opts.User is set. Returns *InvalidArgumentError if
+// opts.User or Config.DefaultUser is set. Returns *InvalidArgumentError if
 // opts.ExpirationInSeconds > 0 when the sandbox has no EnvdAccessToken.
 func (s *Sandbox) DownloadURL(filePath string, opts SignatureOptions) (string, error) {
 	return s.buildFileURL(filePath, SignatureRead, opts, false)
@@ -110,7 +110,7 @@ func (s *Sandbox) buildFileURL(filePath string, op SignatureOperation, opts Sign
 	return s.buildFileURLFromSnapshot(fileURLParams{
 		domain:              domain,
 		accessToken:         accessToken,
-		resolvedUser:        resolveEnvdUser(gatingVer, opts.User),
+		resolvedUser:        resolveEnvdUser(gatingVer, s.cfg.DefaultUser, opts.User),
 		filePath:            filePath,
 		op:                  op,
 		expirationInSeconds: opts.ExpirationInSeconds,

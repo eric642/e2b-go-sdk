@@ -1,6 +1,7 @@
 package e2b
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strconv"
@@ -24,9 +25,10 @@ const (
 	envdMetrics = "0.1.5"
 
 	// envdDefaultUser is the first envd version that infers the default user
-	// server-side. At or above it the SDK omits the username (and the
-	// Authorization Basic header) unless the caller supplies one; below it the
-	// SDK injects DefaultUser to preserve the old behaviour.
+	// server-side. At or above it (when Config.DefaultUser is unset) the SDK
+	// omits the username (and the Authorization Basic header) unless the caller
+	// supplies one; below it the SDK injects DefaultUser to preserve the old
+	// behaviour.
 	envdDefaultUser = "0.4.0"
 
 	// envdEnvdClose is the first envd version supporting stdin close. Below it
@@ -57,8 +59,9 @@ const (
 	envdDebugFallback = "99.99.99"
 )
 
-// DefaultUser is the username the SDK falls back to when none is supplied and
-// the envd build predates server-side default-user inference (envd < 0.4.0).
+// DefaultUser is the username the SDK falls back to on user-scoped envd
+// operations when neither a per-call User nor Config.DefaultUser is set and
+// the envd build predates server-side default-user inference (envd < v0.4.0).
 const DefaultUser = defaultUser
 
 func (s *Sandbox) envdVersionForGating() string {
@@ -110,16 +113,28 @@ func (s *Sandbox) envdSnapshot() (domain, accessToken, gatingVer string, cli *tr
 	return domain, accessToken, gatingVer, cli
 }
 
-func withEnvdCallOpts(ctx context.Context, sbx *Sandbox, requestedUser string, reqTimeout time.Duration) (context.Context, context.CancelFunc) {
+func withResolvedEnvdCallOpts(
+	ctx context.Context,
+	resolvedUser string,
+	reqTimeout time.Duration,
+) (context.Context, context.CancelFunc) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	resolvedUser := resolveEnvdUser(sbx.envdVersionForGating(), requestedUser)
 	ctx = transport.WithEnvdUser(ctx, resolvedUser)
 	if reqTimeout > 0 {
 		return context.WithTimeout(ctx, reqTimeout)
 	}
 	return ctx, func() {}
+}
+
+func withEnvdCallOpts(
+	ctx context.Context,
+	sbx *Sandbox,
+	requestedUser string,
+	reqTimeout time.Duration,
+) (context.Context, context.CancelFunc) {
+	return withResolvedEnvdCallOpts(ctx, sbx.resolveUser(requestedUser), reqTimeout)
 }
 
 func unaryEnvdTimeout(sbx *Sandbox, explicit time.Duration) time.Duration {
@@ -145,14 +160,24 @@ func (s *Sandbox) requireEnvdVersion(minVer, feature string) error {
 	return checkEnvdVersion(s.envdVersionForGating(), minVer, feature)
 }
 
-func resolveEnvdUser(envdVersion, requested string) string {
-	if requested != "" {
-		return requested
+func resolveEnvdUser(envdVersion, defaultCfgUser, requested string) string {
+	if user := cmp.Or(requested, defaultCfgUser); user != "" {
+		return user
 	}
 	if compareEnvdVersions(envdVersion, envdDefaultUser) < 0 {
 		return defaultUser
 	}
 	return ""
+}
+
+func (s *Sandbox) resolveUser(requested string) string {
+	if requested != "" {
+		return requested
+	}
+	if s != nil && s.cfg.DefaultUser != "" {
+		return s.cfg.DefaultUser
+	}
+	return resolveEnvdUser(s.envdVersionForGating(), "", "")
 }
 
 func compareEnvdVersions(a, b string) int {

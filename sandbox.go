@@ -444,7 +444,6 @@ func (s *Sandbox) IsRunning(ctx context.Context) (bool, error) {
 	envd := s.envd
 	domain := s.Domain
 	envdTok := s.EnvdAccessToken
-	envdVer := s.EnvdVersion
 	s.mu.RUnlock()
 
 	if !s.cfg.Debug {
@@ -457,8 +456,6 @@ func (s *Sandbox) IsRunning(ctx context.Context) (bool, error) {
 		if envd == nil && s.cfg.SandboxURL == "" {
 			return isSandboxRunningViaControlPlane(ctx, s.apiCli, s.ID)
 		}
-	} else {
-		envdVer = envdDebugFallback
 	}
 
 	reqCtx := ctx
@@ -485,12 +482,11 @@ func (s *Sandbox) IsRunning(ctx context.Context) (bool, error) {
 	} else {
 		auth = transport.EnvdAuth{
 			Token:     envdTok,
-			User:      resolveEnvdUser(envdVer, ""),
 			SandboxID: s.ID,
 			Headers:   s.cfg.envdHeaders(),
 		}
 	}
-	transport.ApplyEnvdHeaders(req, auth, resolveEnvdUser(envdVer, ""))
+	transport.ApplyEnvdHeaders(req, auth, "")
 
 	hc := s.httpCli
 	if hc == nil {
@@ -692,7 +688,6 @@ func newSandboxWithDeps(cfg Config, apiCli *apiclient.Client, dataCli *http.Clie
 	envdBase := cfg.sandboxURL(sbx.ID, sbx.Domain)
 	envdAuth := transport.EnvdAuth{
 		Token:     sbx.EnvdAccessToken,
-		User:      resolveEnvdUser(sbx.envdVersionForGating(), ""),
 		SandboxID: sbx.ID,
 		Headers:   cfg.envdHeaders(),
 	}
@@ -762,14 +757,9 @@ func (s *Sandbox) applyConnectedSandbox(connected *apiclient.Sandbox) error {
 
 	var envd *transport.EnvdClients
 	if s.httpCli != nil {
-		gatingVer := envdVer
-		if s.cfg.Debug {
-			gatingVer = envdDebugFallback
-		}
 		envdBase := s.cfg.sandboxURL(s.ID, domain)
 		envdAuth := transport.EnvdAuth{
 			Token:     envdTok,
-			User:      resolveEnvdUser(gatingVer, ""),
 			SandboxID: s.ID,
 			Headers:   s.cfg.envdHeaders(),
 		}

@@ -96,7 +96,6 @@ func newCommandTestSandbox(t *testing.T, envdVer string, cfgMod func(*Config), h
 	dpHTTP := cfg.DataPlaneHTTPClient()
 	envdAuth := transport.EnvdAuth{
 		Token:     "tok",
-		User:      resolveEnvdUser(envdVer, ""),
 		SandboxID: "sbx-cmd-test",
 		Headers:   cfg.envdHeaders(),
 	}

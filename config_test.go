@@ -481,6 +481,33 @@ func TestClientConfigDoesNotAliasRetries(t *testing.T) {
 	}
 }
 
+func TestConfigDefaultUserCloneAndResolve(t *testing.T) {
+	clearEnv(t)
+	if got := (Config{}).resolve().DefaultUser; got != "" {
+		t.Fatalf("zero Config.resolve().DefaultUser = %q, want empty", got)
+	}
+
+	orig := Config{APIKey: "k", DefaultUser: "root"}
+	cloned := orig.Clone()
+	if cloned.DefaultUser != "root" {
+		t.Fatalf("Clone().DefaultUser = %q, want root", cloned.DefaultUser)
+	}
+
+	resolved := orig.Resolve()
+	if resolved.DefaultUser != "root" {
+		t.Fatalf("Resolve().DefaultUser = %q, want root", resolved.DefaultUser)
+	}
+
+	cli, err := NewClient(orig)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	cliCfg := cli.Config()
+	if cliCfg.DefaultUser != "root" {
+		t.Fatalf("Client.Config().DefaultUser = %q, want root", cliCfg.DefaultUser)
+	}
+}
+
 func TestEnvdHeadersExcludeControlPlaneHeaders(t *testing.T) {
 	clearEnv(t)
 	cfg := Config{

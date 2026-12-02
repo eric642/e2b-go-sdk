@@ -49,7 +49,7 @@ func (s *Sandbox) GetEnvs(ctx context.Context, opts ...CommandRequestOptions) (m
 	if cli == nil || cli.API == nil {
 		return nil, newSandboxError("envd client is not initialized", nil)
 	}
-	callCtx, cancel := withEnvdCallOpts(ctx, s, o.User, unaryEnvdTimeout(s, o.RequestTimeout))
+	callCtx, cancel := withResolvedEnvdCallOpts(ctx, o.User, unaryEnvdTimeout(s, o.RequestTimeout))
 	defer cancel()
 
 	resp, err := cli.API.GetEnvs(callCtx)
@@ -88,7 +88,7 @@ func (s *Sandbox) GetEnvdMetrics(ctx context.Context, opts ...CommandRequestOpti
 	if cli == nil || cli.API == nil {
 		return nil, newSandboxError("envd client is not initialized", nil)
 	}
-	callCtx, cancel := withEnvdCallOpts(ctx, s, o.User, unaryEnvdTimeout(s, o.RequestTimeout))
+	callCtx, cancel := withResolvedEnvdCallOpts(ctx, o.User, unaryEnvdTimeout(s, o.RequestTimeout))
 	defer cancel()
 
 	resp, err := cli.API.GetMetrics(callCtx)

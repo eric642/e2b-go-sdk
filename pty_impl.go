@@ -86,7 +86,12 @@ func (p *Pty) Create(ctx context.Context, opts PtyOptions) (*CommandHandle, erro
 		req.Header().Set("Connect-Timeout-Ms", strconv.Itoa(opts.TimeoutMs))
 	}
 
-	streamCtx, clearStartTimeout, cancelAll := startStreamContext(ctx, p.sbx, opts.User, opts.RequestTimeout)
+	streamCtx, clearStartTimeout, cancelAll := startStreamContext(
+		ctx,
+		p.sbx,
+		p.sbx.resolveUser(opts.User),
+		opts.RequestTimeout,
+	)
 
 	stream, err := p.sbx.envdClients().Process.Start(streamCtx, req)
 	if err != nil {
@@ -95,7 +100,6 @@ func (p *Pty) Create(ctx context.Context, opts PtyOptions) (*CommandHandle, erro
 		return nil, mapped
 	}
 	handle := newCommandHandle(p.sbx, nil, nil, opts.OnData, false)
-	handle.user = opts.User
 	handle.clearStartTimeout = clearStartTimeout
 	handle.cancel = cancelAll
 	handle.startStream(streamCtx, &startStream{s: stream})
@@ -132,7 +136,7 @@ func (p *Pty) connectSelector(ctx context.Context, selector *procpb.ProcessSelec
 // Envd: >= v0.1.0
 func (p *Pty) Resize(ctx context.Context, pid uint32, cols, rows uint32, opts ...CommandRequestOptions) error {
 	o := firstCommandReqOpts(opts)
-	callCtx, cancel := withEnvdCallOpts(ctx, p.sbx, o.User, unaryEnvdTimeout(p.sbx, o.RequestTimeout))
+	callCtx, cancel := withResolvedEnvdCallOpts(ctx, o.User, unaryEnvdTimeout(p.sbx, o.RequestTimeout))
 	defer cancel()
 
 	req := connect.NewRequest(&procpb.UpdateRequest{
@@ -149,7 +153,7 @@ func (p *Pty) Resize(ctx context.Context, pid uint32, cols, rows uint32, opts ..
 // Envd: >= v0.1.0
 func (p *Pty) SendInput(ctx context.Context, pid uint32, data []byte, opts ...CommandRequestOptions) error {
 	o := firstCommandReqOpts(opts)
-	callCtx, cancel := withEnvdCallOpts(ctx, p.sbx, o.User, unaryEnvdTimeout(p.sbx, o.RequestTimeout))
+	callCtx, cancel := withResolvedEnvdCallOpts(ctx, o.User, unaryEnvdTimeout(p.sbx, o.RequestTimeout))
 	defer cancel()
 
 	req := connect.NewRequest(&procpb.SendInputRequest{

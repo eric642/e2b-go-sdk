@@ -52,7 +52,6 @@ func newCustomFsSandbox(t *testing.T, envdVer string, cfgMod func(*Config), fsHa
 
 	envdAuth := transport.EnvdAuth{
 		Token:     "envd-tok-1",
-		User:      resolveEnvdUser(envdVer, ""),
 		SandboxID: "sbx-fs-1",
 		Headers:   cfg.envdHeaders(),
 	}
@@ -978,7 +977,6 @@ func newEnvdHTTPSandbox(t *testing.T, envdVersion string, h http.Handler) *Sandb
 		cfg: cfg, httpCli: hc,
 	}
 	envd, err := transport.NewEnvdClients(srv.URL, hc, transport.EnvdAuth{
-		User:      resolveEnvdUser(sbx.envdVersionForGating(), ""),
 		SandboxID: sbx.ID,
 		Headers:   cfg.envdHeaders(),
 	})
