@@ -33,6 +33,7 @@ type envdTestHarness struct {
 
 	mu            sync.Mutex
 	lastHeaders   http.Header
+	lastFilesURI  string
 	lastStartReq  *procpb.StartRequest
 	lastWatchReq  *fspb.WatchDirRequest
 	lastUpdateReq *procpb.UpdateRequest
@@ -48,14 +49,7 @@ type envdTestHarness struct {
 	disconnectCh  chan struct{}
 }
 
-func newEnvdTestHarness(t *testing.T, envdVer string) (*Sandbox, *envdTestHarness) {
-	t.Helper()
-	h := &envdTestHarness{
-		existingPIDs: map[uint32]bool{42: true},
-		existingTags: map[string]uint32{"boot-svc": 42},
-		disconnectCh: make(chan struct{}, 1),
-	}
-
+func (h *envdTestHarness) newMux() *http.ServeMux {
 	procPath, procHandler := processconnect.NewProcessHandler(&harnessProcSvc{h: h})
 	fsPath, fsHandler := filesystemconnect.NewFilesystemHandler(&harnessFsSvc{h: h})
 
@@ -72,8 +66,19 @@ func newEnvdTestHarness(t *testing.T, envdVer string) (*Sandbox, *envdTestHarnes
 	mux.HandleFunc("/files/compose", h.handleCompose)
 	mux.HandleFunc("/envs", h.handleEnvs)
 	mux.HandleFunc("/metrics", h.handleMetrics)
+	mux.HandleFunc("/health", h.handleHealth)
+	return mux
+}
 
-	srv := httptest.NewServer(mux)
+func newEnvdTestHarness(t *testing.T, envdVer string) (*Sandbox, *envdTestHarness) {
+	t.Helper()
+	h := &envdTestHarness{
+		existingPIDs: map[uint32]bool{42: true},
+		existingTags: map[string]uint32{"boot-svc": 42},
+		disconnectCh: make(chan struct{}, 1),
+	}
+
+	srv := httptest.NewServer(h.newMux())
 	t.Cleanup(srv.Close)
 	h.Server = srv
 
@@ -87,7 +92,6 @@ func newEnvdTestHarness(t *testing.T, envdVer string) (*Sandbox, *envdTestHarnes
 
 	envdAuth := transport.EnvdAuth{
 		Token:     "envd-tok-123",
-		User:      resolveEnvdUser(envdVer, ""),
 		SandboxID: "sbx-dp-1",
 		Headers:   cfg.envdHeaders(),
 	}
@@ -123,8 +127,17 @@ func (h *envdTestHarness) headerSnapshot() http.Header {
 	return h.lastHeaders.Clone()
 }
 
+func (h *envdTestHarness) filesURI() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.lastFilesURI
+}
+
 func (h *envdTestHarness) handleFiles(w http.ResponseWriter, r *http.Request) {
 	h.recordHeader(r.Header)
+	h.mu.Lock()
+	h.lastFilesURI = r.URL.RequestURI()
+	h.mu.Unlock()
 	switch r.Method {
 	case http.MethodGet:
 		if r.URL.Query().Get("path") == "/missing" {
@@ -212,6 +225,11 @@ func (h *envdTestHarness) handleMetrics(w http.ResponseWriter, r *http.Request) 
 			{"process": "python3", "seq": 7},
 		},
 	})
+}
+
+func (h *envdTestHarness) handleHealth(w http.ResponseWriter, r *http.Request) {
+	h.recordHeader(r.Header)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 type harnessProcSvc struct {
@@ -561,10 +579,14 @@ func TestEnvdPerCallUserAndHeaderIsolationAcrossRPCAndFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertEnvdIsolationHeaders(t, oldH.headerSnapshot(), DefaultUser)
-	if _, err := oldSbx.Commands.List(ctx); err != nil {
+	if _, err := oldSbx.Commands.Run(ctx, "true", RunOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	assertEnvdIsolationHeaders(t, oldH.headerSnapshot(), DefaultUser)
+	if _, err := oldSbx.Commands.List(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertEnvdIsolationHeaders(t, oldH.headerSnapshot(), "")
 }
 
 func TestFilesystemMetadataGzipSymlinkComposeAndForceMultipart(t *testing.T) {
@@ -1185,5 +1207,575 @@ func TestCommandHandleSymmetryTagOperationsAndEnvdHTTP(t *testing.T) {
 	killedMissingTag, err := sbx.Commands.KillByTag(ctx, "boot-svc")
 	if err != nil || killedMissingTag {
 		t.Fatalf("KillByTag missing = (%v, %v), want (false, nil)", killedMissingTag, err)
+	}
+}
+
+type rootOnlyEnvdOptions struct {
+	envdVer                 string
+	shouldRequireLegacyUser bool
+	defaultUser             string
+	validUsers              map[string]bool
+}
+
+func newRootOnlyEnvdSandbox(t *testing.T, opts rootOnlyEnvdOptions) (*Client, *Sandbox, *envdTestHarness) {
+	t.Helper()
+	clearEnv(t)
+
+	validUsers := opts.validUsers
+	if len(validUsers) == 0 {
+		validUsers = map[string]bool{"root": true, "inspector": true}
+	}
+
+	h := &envdTestHarness{
+		existingPIDs: map[uint32]bool{42: true},
+		existingTags: map[string]uint32{"boot-svc": 42, "pty-svc": 42},
+		disconnectCh: make(chan struct{}, 1),
+	}
+	mux := h.newMux()
+	fsPrefix := "/" + filesystemconnect.FilesystemName + "/"
+
+	// Replicate envd's global AuthenticateUsername middleware + < 0.4.0 user checks:
+	// any Basic Auth header is validated against /etc/passwd on every route (including
+	// GET /health, /envs, /metrics, /files, and Connect-RPC).
+	envdSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rejectJSON := func(status int, body string) {
+			h.recordHeader(r.Header)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+		}
+
+		user, _, hasBasicAuth := r.BasicAuth()
+		if hasBasicAuth && !validUsers[user] {
+			rejectJSON(
+				http.StatusUnauthorized,
+				`{"code":"unauthenticated","message":"invalid username: '`+user+`'"}`,
+			)
+			return
+		}
+		if r.URL.Path == "/files" {
+			qUser := r.URL.Query().Get("username")
+			if opts.shouldRequireLegacyUser && qUser == "" {
+				rejectJSON(
+					http.StatusBadRequest,
+					`{"code":400,"message":"Query argument username is required, but not found"}`,
+				)
+				return
+			}
+			if qUser != "" && !validUsers[qUser] {
+				rejectJSON(http.StatusUnauthorized, `{"code":401,"message":"invalid user"}`)
+				return
+			}
+		}
+		isUserScopedRPC := r.URL.Path == processconnect.ProcessStartProcedure ||
+			strings.HasPrefix(r.URL.Path, fsPrefix)
+		shouldRejectMissingRPCUser := opts.shouldRequireLegacyUser && isUserScopedRPC && !hasBasicAuth
+		if shouldRejectMissingRPCUser {
+			rejectJSON(
+				http.StatusUnauthorized,
+				`{"code":"unauthenticated","message":"no user specified"}`,
+			)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}))
+	t.Cleanup(envdSrv.Close)
+	h.Server = envdSrv
+
+	apiMock := newRESTMock(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resp := map[string]any{
+			"sandboxID":       "sbx-dp-1",
+			"clientID":        "client-1",
+			"templateID":      "root-only",
+			"domain":          "example.com",
+			"envdAccessToken": "envd-tok-123",
+		}
+		if opts.envdVer != "" {
+			resp["envdVersion"] = opts.envdVer
+		}
+		switch r.URL.Path {
+		case "/sandboxes":
+			writeJSON(t, w, http.StatusCreated, resp)
+		case "/sandboxes/sbx-dp-1/connect":
+			writeJSON(t, w, http.StatusOK, resp)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	cfg := apiMock.Config
+	cfg.SandboxURL = envdSrv.URL
+	cfg.DefaultUser = opts.defaultUser
+	cfg.Headers = map[string]string{"X-Control-Only": "leak-me-not", "Authorization": "Bearer cp-bearer"}
+	cfg.ExtraSandboxHeaders = map[string]string{"X-Sandbox-Extra": "ok", "Authorization": "Bearer injected-sbx"}
+
+	cli, err := NewClient(cfg)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	sbx, err := cli.CreateV1(context.Background(), CreateOptions{})
+	if err != nil {
+		t.Fatalf("CreateV1: %v", err)
+	}
+	return cli, sbx, h
+}
+
+func TestRootOnlySandboxNonUserScopedEnvdOperationsOmitBasicAuth(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		envdVer                 string
+		shouldRequireLegacyUser bool
+	}{
+		{name: "envd below 0.4.0", envdVer: "0.3.7", shouldRequireLegacyUser: true},
+		{name: "empty envd version", envdVer: "", shouldRequireLegacyUser: false},
+		{name: "envd at or above 0.4.0", envdVer: "0.6.13", shouldRequireLegacyUser: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			cli, sbx, h := newRootOnlyEnvdSandbox(t, rootOnlyEnvdOptions{
+				envdVer:                 tc.envdVer,
+				shouldRequireLegacyUser: tc.shouldRequireLegacyUser,
+			})
+
+			ok, err := sbx.IsRunning(ctx)
+			if err != nil || !ok {
+				t.Fatalf("IsRunning after CreateV1 = (%v, %v), want (true, nil)", ok, err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "")
+
+			reconnected, err := cli.ConnectV1(ctx, sbx.ID, ConnectOptions{})
+			if err != nil {
+				t.Fatalf("Client.ConnectV1: %v", err)
+			}
+			ok, err = reconnected.IsRunning(ctx)
+			if err != nil || !ok {
+				t.Fatalf("IsRunning after Client.ConnectV1 = (%v, %v), want (true, nil)", ok, err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "")
+
+			if err := sbx.ConnectV1(ctx, ConnectOptions{}); err != nil {
+				t.Fatalf("Sandbox.ConnectV1: %v", err)
+			}
+			ok, err = sbx.IsRunning(ctx)
+			if err != nil || !ok {
+				t.Fatalf("IsRunning after Sandbox.ConnectV1 = (%v, %v), want (true, nil)", ok, err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "")
+
+			rawFallbackSbx := &Sandbox{
+				ID:              "sbx-dp-1",
+				Domain:          "example.com",
+				EnvdVersion:     tc.envdVer,
+				EnvdAccessToken: "envd-tok-123",
+				cfg:             sbx.cfg,
+				httpCli:         sbx.httpCli,
+			}
+			ok, err = rawFallbackSbx.IsRunning(ctx)
+			if err != nil || !ok {
+				t.Fatalf("IsRunning with nil envd client = (%v, %v), want (true, nil)", ok, err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "")
+
+			if _, err := sbx.GetEnvs(ctx); err != nil {
+				t.Fatalf("GetEnvs default: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "")
+
+			if _, err := sbx.GetEnvs(ctx, CommandRequestOptions{User: "inspector"}); err != nil {
+				t.Fatalf("GetEnvs explicit inspector: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "inspector")
+
+			if _, err := sbx.GetEnvs(ctx, CommandRequestOptions{User: "user"}); err == nil {
+				t.Fatal("expected *AuthenticationError when explicitly requesting missing 'user'")
+			} else if authErr, isAuth := errors.AsType[*AuthenticationError](err); !isAuth || authErr.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("want *AuthenticationError(401), got %T: %v", err, err)
+			}
+
+			if tc.envdVer != "" {
+				if _, err := sbx.GetEnvdMetrics(ctx); err != nil {
+					t.Fatalf("GetEnvdMetrics default: %v", err)
+				}
+				assertEnvdIsolationHeaders(t, h.headerSnapshot(), "")
+
+				if _, err := sbx.GetEnvdMetrics(ctx, CommandRequestOptions{User: "inspector"}); err != nil {
+					t.Fatalf("GetEnvdMetrics explicit inspector: %v", err)
+				}
+				assertEnvdIsolationHeaders(t, h.headerSnapshot(), "inspector")
+			}
+
+			resetTargets := func() {
+				h.mu.Lock()
+				h.existingPIDs[42] = true
+				h.existingTags["boot-svc"] = 42
+				h.existingTags["pty-svc"] = 42
+				h.mu.Unlock()
+			}
+
+			if _, err := sbx.Commands.List(ctx); err != nil {
+				t.Fatalf("Commands.List default: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "")
+			if _, err := sbx.Commands.List(ctx, CommandRequestOptions{User: "inspector"}); err != nil {
+				t.Fatalf("Commands.List inspector: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "inspector")
+
+			connCmd, err := sbx.Commands.Connect(ctx, 42)
+			if err != nil {
+				t.Fatalf("Commands.Connect default: %v", err)
+			}
+			_, _ = connCmd.Wait(ctx)
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "")
+
+			connTag, err := sbx.Commands.ConnectByTag(ctx, "boot-svc")
+			if err != nil {
+				t.Fatalf("Commands.ConnectByTag default: %v", err)
+			}
+			_, _ = connTag.Wait(ctx)
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "")
+
+			connTagExplicit, err := sbx.Commands.ConnectByTag(ctx, "boot-svc", CommandConnectOptions{User: "inspector"})
+			if err != nil {
+				t.Fatalf("Commands.ConnectByTag inspector: %v", err)
+			}
+			_, _ = connTagExplicit.Wait(ctx)
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "inspector")
+
+			if err := sbx.Commands.SendStdin(ctx, 42, []byte("hi\n")); err != nil {
+				t.Fatalf("Commands.SendStdin default: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "")
+
+			resetTargets()
+			cs, err := sbx.Commands.StreamInput(ctx, 42)
+			if err != nil {
+				t.Fatalf("Commands.StreamInput default: %v", err)
+			}
+			if err := cs.SendData([]byte("chunk\n")); err != nil {
+				t.Fatalf("StreamInput SendData: %v", err)
+			}
+			if err := cs.Close(); err != nil {
+				t.Fatalf("StreamInput Close: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "")
+
+			resetTargets()
+			if _, err := sbx.Commands.SendSignal(ctx, 42, SignalSIGTERM); err != nil {
+				t.Fatalf("Commands.SendSignal default: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "")
+
+			resetTargets()
+			if _, err := sbx.Commands.Kill(ctx, 42); err != nil {
+				t.Fatalf("Commands.Kill default: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "")
+
+			resetTargets()
+			if _, err := sbx.Commands.Kill(ctx, 42, CommandRequestOptions{User: "inspector"}); err != nil {
+				t.Fatalf("Commands.Kill inspector: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "inspector")
+
+			resetTargets()
+			if _, err := sbx.Commands.KillByTag(ctx, "boot-svc"); err != nil {
+				t.Fatalf("Commands.KillByTag default: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "")
+
+			resetTargets()
+			ptyConn, err := sbx.Pty.Connect(ctx, 42, PtyConnectOptions{})
+			if err != nil {
+				t.Fatalf("Pty.Connect default: %v", err)
+			}
+			_, _ = ptyConn.Wait(ctx)
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "")
+
+			ptyTagConn, err := sbx.Pty.ConnectByTag(ctx, "pty-svc", PtyConnectOptions{})
+			if err != nil {
+				t.Fatalf("Pty.ConnectByTag default: %v", err)
+			}
+			_, _ = ptyTagConn.Wait(ctx)
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "")
+
+			if err := sbx.Pty.Resize(ctx, 42, 120, 40); err != nil {
+				t.Fatalf("Pty.Resize default: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "")
+			if err := sbx.Pty.Resize(ctx, 42, 120, 40, CommandRequestOptions{User: "inspector"}); err != nil {
+				t.Fatalf("Pty.Resize inspector: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "inspector")
+
+			if err := sbx.Pty.SendInput(ctx, 42, []byte("pwd\r")); err != nil {
+				t.Fatalf("Pty.SendInput default: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "")
+
+			resetTargets()
+			ps, err := sbx.Pty.StreamInput(ctx, 42)
+			if err != nil {
+				t.Fatalf("Pty.StreamInput default: %v", err)
+			}
+			if err := ps.SendPty([]byte("ls\r")); err != nil {
+				t.Fatalf("Pty.StreamInput SendPty: %v", err)
+			}
+			if err := ps.Close(); err != nil {
+				t.Fatalf("Pty.StreamInput Close: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "")
+
+			resetTargets()
+			if _, err := sbx.Pty.Kill(ctx, 42); err != nil {
+				t.Fatalf("Pty.Kill default: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "")
+
+			if tc.envdVer == "0.6.13" {
+				if err := sbx.Commands.CloseStdin(ctx, 42); err != nil {
+					t.Fatalf("Commands.CloseStdin default: %v", err)
+				}
+				assertEnvdIsolationHeaders(t, h.headerSnapshot(), "")
+			}
+
+			holdCh := make(chan struct{})
+			h.mu.Lock()
+			h.holdStartCh = holdCh
+			h.existingPIDs[42] = true
+			h.mu.Unlock()
+
+			var releaseHoldOnce sync.Once
+			releaseHold := func() {
+				releaseHoldOnce.Do(func() {
+					close(holdCh)
+					h.mu.Lock()
+					h.holdStartCh = nil
+					h.mu.Unlock()
+				})
+			}
+			t.Cleanup(releaseHold)
+
+			bgHandle, err := sbx.Commands.Start(ctx, "cat", RunOptions{
+				User:        "root",
+				Background:  true,
+				EnableStdin: true,
+			})
+			if err != nil {
+				t.Fatalf("Commands.Start(User=root): %v", err)
+			}
+			t.Cleanup(bgHandle.Disconnect)
+			if _, err := bgHandle.WaitPID(ctx); err != nil {
+				t.Fatalf("WaitPID: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "root")
+
+			if err := bgHandle.SendStdin(ctx, []byte("x\n")); err != nil {
+				t.Fatalf("bgHandle.SendStdin: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "")
+
+			if err := bgHandle.SendStdin(ctx, []byte("y\n"), CommandRequestOptions{User: "inspector"}); err != nil {
+				t.Fatalf("bgHandle.SendStdin(inspector): %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "inspector")
+
+			if err := bgHandle.ResizePty(ctx, 90, 30); err != nil {
+				t.Fatalf("bgHandle.ResizePty: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "")
+
+			if tc.envdVer == "0.6.13" {
+				if err := bgHandle.CloseStdin(ctx); err != nil {
+					t.Fatalf("bgHandle.CloseStdin: %v", err)
+				}
+				assertEnvdIsolationHeaders(t, h.headerSnapshot(), "")
+			}
+
+			if _, err := bgHandle.Kill(ctx); err != nil {
+				t.Fatalf("bgHandle.Kill: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "")
+
+			releaseHold()
+			_, _ = bgHandle.Wait(ctx)
+		})
+	}
+}
+
+func TestConfigDefaultUserAcrossEnvdVersionsOnRootOnlySandbox(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		envdVer                 string
+		shouldRequireLegacyUser bool
+	}{
+		{name: "envd below 0.4.0", envdVer: "0.3.7", shouldRequireLegacyUser: true},
+		{name: "empty envd version", envdVer: "", shouldRequireLegacyUser: false},
+		{name: "envd at or above 0.4.0", envdVer: "0.6.13", shouldRequireLegacyUser: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			_, sbx, h := newRootOnlyEnvdSandbox(t, rootOnlyEnvdOptions{
+				envdVer:                 tc.envdVer,
+				shouldRequireLegacyUser: tc.shouldRequireLegacyUser,
+				defaultUser:             "root",
+			})
+
+			if _, err := sbx.Commands.Run(ctx, "id", RunOptions{}); err != nil {
+				t.Fatalf("Commands.Run default user: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "root")
+
+			ptyH, err := sbx.Pty.Create(ctx, PtyOptions{})
+			if err != nil {
+				t.Fatalf("Pty.Create default user: %v", err)
+			}
+			if _, err := ptyH.Wait(ctx); err != nil {
+				t.Fatalf("Pty.Create Wait: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "root")
+
+			if _, err := sbx.Git.Init(ctx, "/tmp/repo", GitInitOptions{}); err != nil {
+				t.Fatalf("Git.Init default user: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "root")
+
+			if _, err := sbx.Files.Stat(ctx, "/etc/hosts", FsOptions{}); err != nil {
+				t.Fatalf("Files.Stat: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "root")
+
+			if _, err := sbx.Files.List(ctx, "/etc", FsOptions{}); err != nil {
+				t.Fatalf("Files.List: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "root")
+
+			if err := sbx.Files.MakeDir(ctx, "/root/dir", FsOptions{}); err != nil {
+				t.Fatalf("Files.MakeDir: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "root")
+
+			if err := sbx.Files.Move(ctx, "/root/a", "/root/b", FsOptions{}); err != nil {
+				t.Fatalf("Files.Move: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "root")
+
+			if err := sbx.Files.Remove(ctx, "/root/b", FsOptions{}); err != nil {
+				t.Fatalf("Files.Remove: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "root")
+
+			wh, err := sbx.Files.Watch(ctx, "/root", false)
+			if err != nil {
+				t.Fatalf("Files.Watch without options: %v", err)
+			}
+			watchHdr := h.headerSnapshot()
+			if err := wh.Stop(ctx); err != nil {
+				t.Fatalf("WatchHandle.Stop: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, watchHdr, "root")
+
+			if _, err := sbx.Files.ReadBytes(ctx, "/root/file.txt", FsOptions{}); err != nil {
+				t.Fatalf("Files.ReadBytes: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "root")
+			if readURI := h.filesURI(); !strings.Contains(readURI, "username=root") {
+				t.Fatalf("ReadBytes URL missing username=root: %s", readURI)
+			}
+
+			if _, err := sbx.Files.WriteBytes(ctx, "/root/out.txt", []byte("ok"), FsOptions{}); err != nil {
+				t.Fatalf("Files.WriteBytes: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "root")
+			if writeURI := h.filesURI(); !strings.Contains(writeURI, "username=root") {
+				t.Fatalf("WriteBytes URL missing username=root: %s", writeURI)
+			}
+
+			if tc.envdVer == "0.6.13" {
+				if _, err := sbx.Files.Compose(ctx, []string{"/a", "/b"}, "/c", FsOptions{}); err != nil {
+					t.Fatalf("Files.Compose: %v", err)
+				}
+				assertEnvdIsolationHeaders(t, h.headerSnapshot(), "root")
+				h.mu.Lock()
+				compUser, _ := h.composeBody["username"].(string)
+				h.mu.Unlock()
+				if compUser != "root" {
+					t.Fatalf("Compose body username = %q, want root", compUser)
+				}
+			}
+
+			if _, err := sbx.Commands.Run(ctx, "id", RunOptions{User: "inspector"}); err != nil {
+				t.Fatalf("Commands.Run override: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "inspector")
+
+			ptyOverride, err := sbx.Pty.Create(ctx, PtyOptions{User: "inspector"})
+			if err != nil {
+				t.Fatalf("Pty.Create override: %v", err)
+			}
+			_, _ = ptyOverride.Wait(ctx)
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "inspector")
+
+			if _, err := sbx.Files.Stat(ctx, "/etc/hosts", FsOptions{User: "inspector"}); err != nil {
+				t.Fatalf("Files.Stat override: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "inspector")
+
+			if _, err := sbx.Files.WriteBytes(ctx, "/tmp/x", []byte("1"), FsOptions{User: "inspector"}); err != nil {
+				t.Fatalf("Files.WriteBytes override: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, h.headerSnapshot(), "inspector")
+			if overrideURI := h.filesURI(); !strings.Contains(overrideURI, "username=inspector") {
+				t.Fatalf("WriteBytes override URL missing username=inspector: %s", overrideURI)
+			}
+
+			whOverride, err := sbx.Files.WatchWithOptions(ctx, "/tmp", WatchOptions{User: "inspector"})
+			if err != nil {
+				t.Fatalf("Files.WatchWithOptions override: %v", err)
+			}
+			watchOverrideHdr := h.headerSnapshot()
+			_ = whOverride.Stop(ctx)
+			assertEnvdIsolationHeaders(t, watchOverrideHdr, "inspector")
+
+			_, inspectorSbx, inspectorH := newRootOnlyEnvdSandbox(t, rootOnlyEnvdOptions{
+				envdVer:                 tc.envdVer,
+				shouldRequireLegacyUser: tc.shouldRequireLegacyUser,
+				defaultUser:             "inspector",
+			})
+			if _, err := inspectorSbx.GetMcpToken(ctx); err != nil {
+				t.Fatalf("GetMcpToken with DefaultUser=inspector: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, inspectorH.headerSnapshot(), "root")
+
+			_, nonUserScopedSbx, nonUserH := newRootOnlyEnvdSandbox(t, rootOnlyEnvdOptions{
+				envdVer:                 tc.envdVer,
+				shouldRequireLegacyUser: tc.shouldRequireLegacyUser,
+				defaultUser:             "bogus-default",
+			})
+			ok, err := nonUserScopedSbx.IsRunning(ctx)
+			if err != nil || !ok {
+				t.Fatalf("IsRunning with invalid DefaultUser = (%v, %v), want (true, nil)", ok, err)
+			}
+			assertEnvdIsolationHeaders(t, nonUserH.headerSnapshot(), "")
+
+			if _, err := nonUserScopedSbx.GetEnvs(ctx); err != nil {
+				t.Fatalf("GetEnvs with invalid DefaultUser: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, nonUserH.headerSnapshot(), "")
+
+			if _, err := nonUserScopedSbx.Commands.List(ctx); err != nil {
+				t.Fatalf("Commands.List with invalid DefaultUser: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, nonUserH.headerSnapshot(), "")
+
+			if _, err := nonUserScopedSbx.Commands.Kill(ctx, 42); err != nil {
+				t.Fatalf("Commands.Kill with invalid DefaultUser: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, nonUserH.headerSnapshot(), "")
+
+			if err := nonUserScopedSbx.Pty.Resize(ctx, 42, 80, 24); err != nil {
+				t.Fatalf("Pty.Resize with invalid DefaultUser: %v", err)
+			}
+			assertEnvdIsolationHeaders(t, nonUserH.headerSnapshot(), "")
+		})
 	}
 }

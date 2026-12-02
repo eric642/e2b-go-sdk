@@ -79,18 +79,68 @@ func TestEnvdGateThresholds(t *testing.T) {
 	}
 }
 
-func TestResolveEnvdUser(t *testing.T) {
-	if got := resolveEnvdUser("0.3.9", ""); got != DefaultUser {
-		t.Fatalf("envd < 0.4.0 empty user = %q, want %q", got, DefaultUser)
+func TestResolveEnvdUserAndSandboxResolveUser(t *testing.T) {
+	cases := []struct {
+		name           string
+		envdVer        string
+		defaultCfgUser string
+		requested      string
+		debug          bool
+		want           string
+	}{
+		{name: "old envd no config no req", envdVer: "0.3.9", want: DefaultUser},
+		{name: "empty envd no config no req", envdVer: "", want: DefaultUser},
+		{name: "at gate no config no req", envdVer: "0.4.0", want: ""},
+		{name: "new envd no config no req", envdVer: "0.6.13", want: ""},
+		{name: "debug no config no req", envdVer: "0.2.0", debug: true, want: ""},
+		{name: "old envd default root", envdVer: "0.3.9", defaultCfgUser: "root", want: "root"},
+		{name: "empty envd default root", envdVer: "", defaultCfgUser: "root", want: "root"},
+		{name: "at gate default root", envdVer: "0.4.0", defaultCfgUser: "root", want: "root"},
+		{name: "new envd default root", envdVer: "0.6.13", defaultCfgUser: "root", want: "root"},
+		{name: "debug default root", envdVer: "0.2.0", defaultCfgUser: "root", debug: true, want: "root"},
+		{
+			name:           "explicit beats default on old envd",
+			envdVer:        "0.3.9",
+			defaultCfgUser: "root",
+			requested:      "alice",
+			want:           "alice",
+		},
+		{
+			name:           "explicit beats default on new envd",
+			envdVer:        "0.6.13",
+			defaultCfgUser: "root",
+			requested:      "alice",
+			want:           "alice",
+		},
+		{
+			name:      "explicit beats empty default on empty envd",
+			envdVer:   "",
+			requested: "alice",
+			want:      "alice",
+		},
 	}
-	if got := resolveEnvdUser("0.4.0", ""); got != "" {
-		t.Fatalf("envd >= 0.4.0 empty user = %q, want empty", got)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sbx := &Sandbox{
+				EnvdVersion: tc.envdVer,
+				cfg:         Config{DefaultUser: tc.defaultCfgUser, Debug: tc.debug},
+			}
+			if got := sbx.resolveUser(tc.requested); got != tc.want {
+				t.Fatalf("sbx.resolveUser(%q) = %q, want %q", tc.requested, got, tc.want)
+			}
+			got := resolveEnvdUser(sbx.envdVersionForGating(), tc.defaultCfgUser, tc.requested)
+			if got != tc.want {
+				t.Fatalf("resolveEnvdUser() = %q, want %q", got, tc.want)
+			}
+		})
 	}
-	if got := resolveEnvdUser("0.6.13", "root"); got != "root" {
-		t.Fatalf("explicit user = %q, want root", got)
+
+	var nilSbx *Sandbox
+	if got := nilSbx.resolveUser(""); got != DefaultUser {
+		t.Fatalf("nilSbx.resolveUser(\"\") = %q, want %q", got, DefaultUser)
 	}
-	if got := resolveEnvdUser("0.2.0", "alice"); got != "alice" {
-		t.Fatalf("explicit user on old envd = %q, want alice", got)
+	if got := nilSbx.resolveUser("root"); got != "root" {
+		t.Fatalf("nilSbx.resolveUser(\"root\") = %q, want root", got)
 	}
 }
 

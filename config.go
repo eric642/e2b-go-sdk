@@ -124,6 +124,19 @@ type Config struct {
 	// envd Authorization header.
 	ExtraSandboxHeaders map[string]string
 
+	// DefaultUser sets the default guest username for user-scoped envd
+	// operations (Commands.Run/Start, Pty.Create, Files.*, Git.*, and signed
+	// /files URLs) when a per-call User is empty.
+	//
+	// When empty, envd >= v0.4.0 omits the username so envd infers the
+	// template's configured default user, while envd < v0.4.0 (or an unknown
+	// EnvdVersion) falls back to "user" (DefaultUser). When non-empty (e.g.
+	// "root" for root-only container images), user-scoped calls without an
+	// explicit per-call User use this username across all envd versions.
+	// Non-user-scoped envd requests (Sandbox.IsRunning, GetEnvs,
+	// GetEnvdMetrics, and PID/tag process controls) never send DefaultUser.
+	DefaultUser string
+
 	// HTTPClient optionally overrides the transport. If nil the SDK builds
 	// clients on a shared, pooled transport honoring Proxy and HTTPVersion.
 	// Control-plane requests wrap its Transport with the retry policy.

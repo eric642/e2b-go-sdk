@@ -249,3 +249,92 @@ func TestBuildFileURLKeepsExplicitUsername(t *testing.T) {
 		t.Fatalf("explicit username must survive: %s", raw)
 	}
 }
+
+func TestSignedURLsHonorConfigDefaultUser(t *testing.T) {
+	verCases := []struct {
+		name    string
+		envdVer string
+	}{
+		{name: "envd below 0.4.0", envdVer: "0.3.0"},
+		{name: "empty envd version", envdVer: ""},
+		{name: "envd at or above 0.4.0", envdVer: "0.6.13"},
+	}
+	for _, vc := range verCases {
+		t.Run(vc.name, func(t *testing.T) {
+			sbx := &Sandbox{
+				ID:              "sbx-1",
+				Domain:          "example.com",
+				EnvdVersion:     vc.envdVer,
+				EnvdAccessToken: "tok",
+				cfg:             Config{Domain: "example.com", DefaultUser: "root"},
+			}
+			urlCases := []struct {
+				name string
+				op   SignatureOperation
+				call func(SignatureOptions) (string, error)
+			}{
+				{
+					name: "upload url",
+					op:   SignatureWrite,
+					call: func(o SignatureOptions) (string, error) {
+						return sbx.UploadURL("/data.bin", o)
+					},
+				},
+				{
+					name: "download url",
+					op:   SignatureRead,
+					call: func(o SignatureOptions) (string, error) {
+						return sbx.DownloadURL("/data.bin", o)
+					},
+				},
+				{
+					name: "signed upload url",
+					op:   SignatureWrite,
+					call: func(o SignatureOptions) (string, error) {
+						return sbx.SignedUploadURL("/data.bin", o)
+					},
+				},
+				{
+					name: "signed download url",
+					op:   SignatureRead,
+					call: func(o SignatureOptions) (string, error) {
+						return sbx.SignedDownloadURL("/data.bin", o)
+					},
+				},
+			}
+			for _, tc := range urlCases {
+				t.Run(tc.name, func(t *testing.T) {
+					assertSignedUser := func(opts SignatureOptions, wantUser string) {
+						t.Helper()
+						rawURL, err := tc.call(opts)
+						if err != nil {
+							t.Fatalf("%s(%+v): %v", tc.name, opts, err)
+						}
+						parsedURL, err := url.Parse(rawURL)
+						if err != nil {
+							t.Fatalf("parse url: %v", err)
+						}
+						if got := parsedURL.Query().Get("username"); got != wantUser {
+							t.Fatalf("username = %q, want %q (%s)", got, wantUser, rawURL)
+						}
+						wantSig, err := GetSignature(
+							"/data.bin",
+							tc.op,
+							"tok",
+							SignatureOptions{User: wantUser},
+						)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if got := parsedURL.Query().Get("signature"); got != wantSig.Value {
+							t.Fatalf("signature = %q, want %q", got, wantSig.Value)
+						}
+					}
+
+					assertSignedUser(SignatureOptions{}, "root")
+					assertSignedUser(SignatureOptions{User: "alice"}, "alice")
+				})
+			}
+		})
+	}
+}

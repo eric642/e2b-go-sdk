@@ -121,7 +121,7 @@ Package-level `e2b.Create` / `CreateV1` / `Connect` / `ConnectV1` / `Resume` / `
 | `E2B_HTTP_VERSION` | Force HTTP protocol version: `"1.1"` (`HTTPVersion1`) or `"2"` (`HTTPVersion2`) |
 | `E2B_DEBUG` | `"true"` targets local debug servers (`localhost:3000` API, `localhost:8080` volumes, `localhost:49983` `envd`) |
 
-`e2b.Config` also supports explicit `Proxy` (`http://`, `https://`, `socks5://`, `socks5h://`, or `host:port`), `Retries` (default `3`, honoring `Should-Retry` and `Retry-After`), `Headers` (control-plane only), and `ExtraSandboxHeaders` (`envd` only).
+`e2b.Config` also supports explicit `Proxy` (`http://`, `https://`, `socks5://`, `socks5h://`, or `host:port`), `Retries` (default `3`, honoring `Should-Retry` and `Retry-After`), `Headers` (control-plane only), `ExtraSandboxHeaders` (`envd` only), and `DefaultUser` (default guest username for user-scoped `envd` operations when per-call `User` is unset, e.g. `"root"` on root-only images).
 
 ## Packages
 
@@ -183,7 +183,7 @@ The SDK follows a strict two-layer design so multi-generation support stays pred
      - `>= v0.1.0`: minimum `envd` floor on sandbox creation
      - `>= v0.1.4`: recursive `Filesystem.Watch` / `WatchWithOptions`
      - `>= v0.1.5`: `Sandbox.GetMetrics`
-     - `>= v0.4.0`: omits default username and `Authorization` header unless `User` is explicitly provided (`< v0.4.0` falls back to `"user"`)
+     - `>= v0.4.0`: omits default username and `Authorization: Basic` on user-scoped operations when per-call `User` and `Config.DefaultUser` are unset so `envd` infers the template user (`< v0.4.0` or empty `EnvdVersion` falls back to `"user"`; `Config.DefaultUser` applies across all `envd` versions unless overridden by per-call `User`, while non-user-scoped `/health`, `/envs`, `/metrics`, and PID/tag `Commands`/`Pty` RPCs always omit `Authorization: Basic` when `User` is unset)
      - `>= v0.5.2`: `Commands.CloseStdin` / `CommandHandle.CloseStdin`
      - `>= v0.5.5`: `Filesystem.Compose` (`POST /files/compose`)
      - `>= v0.5.7`: `Filesystem` uploads use `application/octet-stream` (`< v0.5.7` falls back to `multipart/form-data`)
