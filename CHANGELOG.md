@@ -59,9 +59,11 @@ When cutting a release:
 6. `git add spec/ internal/ VERSION CHANGELOG.md && git commit -m "release vX.Y.Z"`.
 7. `git tag vX.Y.Z && git push origin main --tags`.
 
-Pushing the `vX.Y.Z` tag triggers `.github/workflows/release.yml`, which
-re-runs `go vet`/`go test -race` against the tagged commit and then
-publishes a GitHub Release. Its notes list every non-merge commit since the
+Pushing the `vX.Y.Z` tag (either from the CLI or by publishing a release in
+the GitHub UI) triggers `.github/workflows/release.yml`, which re-runs
+`go vet`/`go test -race` against the tagged commit and publishes a GitHub
+Release (or skips duplicate Release creation if one was already published via
+the GitHub UI). Generated notes list every non-merge commit since the
 previous `v*` tag plus a `compare/<prev>...<new>` link. Preview the body
 locally before tagging with `bash scripts/release-notes.sh vX.Y.Z`.
 
